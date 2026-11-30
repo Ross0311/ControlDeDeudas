@@ -106,6 +106,7 @@ async function cargarTodo(primeraVez = false) {
     S.ultimaCarga = Date.now();
     if (primeraVez && !t.length && !p.length) await sembrar();
     if (!S.categorias.length) await sembrarCategorias();
+    if (!S.ajustes.mapeo_sueldo && S.cobros.length) await migrarCobros();
     if (!S.mes) S.mes = mesPorDefecto();
     render();
   } catch (err) {
@@ -116,6 +117,16 @@ async function cargarTodo(primeraVez = false) {
       pantallaError('Falta actualizar la base de datos.<br>Ejecuta el archivo de actualización en el SQL Editor de Supabase y vuelve a intentar.<br><span class="tiny">' + esc(m) + '</span>');
     else pantallaError('Error cargando datos: ' + esc(m));
   }
+}
+
+/** Una sola vez: los cobros guardados por mes de pago pasan al mes de sueldo correspondiente. */
+async function migrarCobros() {
+  const d0 = String(diasDePago()[0]).padStart(2, '0');
+  for (const c of S.cobros) {
+    const nuevo = mesSueldo(`${c.periodo}-${d0}`);
+    if (nuevo !== c.periodo) { await db.actualizar('cobros', c.id, { periodo: nuevo }); c.periodo = nuevo; }
+  }
+  await guardarAjustes({ mapeo_sueldo: 1 }, true);
 }
 
 async function sembrar() {
@@ -163,7 +174,7 @@ async function autoCategorizar(silencioso = false) {
 function mesPorDefecto() {
   const hoy = L.hoyISO();
   const futuras = calcularCargos().map(c => c.fecha_pago).filter(f => f >= hoy).sort();
-  return futuras.length ? L.periodo(futuras[0]) : L.periodo(hoy);
+  return futuras.length ? mesSueldo(futuras[0]) : mesSueldo(hoy);
 }
 
 function registrarSW() {
@@ -216,15 +227,32 @@ const aSoles = (n, mon) => r2(mon === 'USD' ? Number(n) * tipoCambio() : Number(
 /** Total de una lista de cargos mostrando dólares aparte si hay. */
 const totalTxt = (items) => { const usd = suma(items.filter(c => c.moneda === 'USD'), c => c.montoOrig); const pen = suma(items.filter(c => c.moneda !== 'USD'), c => c.montoOrig);
   return usd ? `${soles(pen)} + ${dinero(usd, 'USD')}` : soles(pen); };
+/** Día del mes en que te depositan el sueldo (por defecto 25). */
+const diaSueldo = () => Math.min(31, Math.max(1, Number(S.ajustes.dia_sueldo) || 25));
+/** Mes de sueldo con el que se paga algo que vence en `fecha`:
+ *  todo lo que vence desde el día de sueldo de un mes hasta el día anterior del mes siguiente
+ *  se paga con el sueldo de ese mes. Ej. sueldo el 25: un pago del 05/12 → sueldo de noviembre. */
+function mesSueldo(fecha) {
+  const { y, m, d } = L.partes(fecha);
+  return d >= Math.min(diaSueldo(), L.diasDelMes(y, m)) ? L.periodo(fecha) : L.sumarPeriodo(L.periodo(fecha), -1);
+}
+/** Rango de fechas que cubre un mes de sueldo, ej. "25/11 al 24/12". */
+function rangoSueldo(per) {
+  const [y, m] = per.split('-').map(Number);
+  const ini = L.armar(y, m, diaSueldo()); const fin = L.sumarDias(L.armar(y, m + 1, diaSueldo()), -1);
+  return { ini, fin, txt: `${L.fechaCorta(ini).slice(0, 5)} al ${L.fechaCorta(fin).slice(0, 5)}` };
+}
 /** Días de pago de las tarjetas activas (ej. [5, 8]). */
 const diasDePago = () => { const d = [...new Set(S.tarjetas.filter(t => t.activa !== false).map(t => Number(t.dia_pago)))].sort((a, b) => a - b); return d.length ? d : [1]; };
-/** Mes de pago que un ingreso alcanza a cubrir: solo sirve si llega ANTES del primer pago del mes. */
+/** Mes de sueldo al que se suma un ingreso extra: el del primer pago que vence el mismo día o después de recibirlo. */
 function mesQueCubre(fecha) {
-  const { d } = L.partes(fecha); const per = L.periodo(fecha);
-  return d < diasDePago()[0] ? per : L.sumarPeriodo(per, 1);
+  const { y, m } = L.partes(fecha);
+  const candidatas = [0, 1, 2].flatMap(k => diasDePago().map(d => L.armar(y, m + k, d))).filter(f => f >= fecha).sort();
+  return mesSueldo(candidatas[0] || fecha);
 }
 /** Fechas de pago de un mes, ej. "05/12 y 08/12". */
-const fechasPagoTexto = (per) => diasDePago().map(d => L.fechaCorta(L.armar(+per.slice(0, 4), +per.slice(5, 7), d)).slice(0, 5)).join(' y ');
+const fechasPagoTexto = (per) => { const r = rangoSueldo(per); const fs = [0, 1].flatMap(k => diasDePago().map(d => L.armar(+per.slice(0, 4), +per.slice(5, 7) + k, d))).filter(f => f >= r.ini && f <= r.fin).sort();
+  return fs.map(f => L.fechaCorta(f).slice(0, 5)).join(', ').replace(/, ([^,]*)$/, ' y $1') || r.txt; };
 const extrasMes = (per) => S.ingresos.filter(i => mesQueCubre(i.fecha) === per);
 const ingresoMes = (per) => r2(ingreso() + suma(extrasMes(per)));
 const TIPOS_INGRESO = [['extra', '🛠️', 'Trabajo extra'], ['grati', '🎄', 'Gratificación'], ['cts', '🏦', 'CTS'], ['bono', '🎯', 'Bono'], ['otro', '💵', 'Otro']];
@@ -244,7 +272,7 @@ function estadoMes(per) {
   const items = cargosDelMes(per);
   const bancos = [...new Set(items.map(c => c.tarjeta.banco))];
   const nVal = items.filter(c => validado(c.id)).length;
-  const bPag = bancos.filter(b => estadoDe(b, per)?.pagado).length;
+  const bPag = bancos.filter(b => estadoDe(b, L.periodo(items.find(c => c.tarjeta.banco === b).fecha_pago))?.pagado).length;
   const deudas = deudasPersonas(per, items);
   const cobrados = deudas.filter(d => d.falta < 0.01).length;
   const cerrado = items.length > 0 && nVal === items.length && bPag === bancos.length && cobrados === deudas.length;
@@ -311,7 +339,7 @@ function calcularCargos() {
   }
   return out;
 }
-const cargosDelMes = (per) => S.cargos.filter(c => L.periodo(c.fecha_pago) === per);
+const cargosDelMes = (per) => S.cargos.filter(c => mesSueldo(c.fecha_pago) === per);
 
 /** Próximos pagos por banco (desde hoy), con días que faltan. */
 function proximosPagos(maxDias = 45) {
@@ -414,18 +442,19 @@ function postRender() {
     const el = $('#' + id); if (el) el.onchange = () => { S.filtro[k] = el.value; const y = window.scrollY; render(); window.scrollTo(0, y); };
   }
   document.querySelectorAll('[data-banco-input]').forEach(inp => {
-    inp.onchange = () => guardarEstado(inp.dataset.bancoInput, { monto_banco: inp.value === '' ? null : r2(inp.value) });
+    inp.onchange = () => guardarEstado(inp.dataset.bancoInput, { monto_banco: inp.value === '' ? null : r2(inp.value) }, inp.dataset.per);
   });
   const ing = $('#aj-ingreso'); if (ing) ing.onchange = () => guardarAjustes({ ingreso: r2(ing.value) || 0 });
   const pp = $('#aj-principal'); if (pp) pp.onchange = () => guardarAjustes({ principal_id: pp.value });
+  const dsu = $('#aj-dia'); if (dsu) dsu.onchange = () => { const v = parseInt(dsu.value); if (v >= 1 && v <= 31) { guardarAjustes({ dia_sueldo: v }); S.mes = mesPorDefecto(); } };
   const tc = $('#aj-tc'); if (tc) tc.onchange = () => { const v = Number(tc.value); if (v > 0) guardarAjustes({ tipo_cambio: v }); };
   montarTooltips();
 }
 
-const navMes = (sub = 'Mes de pago') => `
+const navMes = (sub = '') => `
   <div class="monthnav">
     <button data-act="mes" data-v="-1" aria-label="Mes anterior">${ICON.left}</button>
-    <div class="m">${capital(L.nombreMes(S.mes))}<span class="tiny">${sub}</span></div>
+    <div class="m" style="text-transform:none">Sueldo de ${L.nombreMes(S.mes)}<span class="tiny">${sub ? sub + ' · ' : ''}pagos del ${rangoSueldo(S.mes).txt}</span></div>
     <button data-act="mes" data-v="1" aria-label="Mes siguiente">${ICON.right}</button>
   </div>`;
 
@@ -450,7 +479,7 @@ function vistaAvisos() {
     ${proximos.map(g => {
       const nivel = g.dias <= 3 ? 'bad' : g.dias <= 7 ? 'warn' : 'info';
       const cuando = g.dias === 0 ? 'Hoy' : g.dias === 1 ? 'Mañana' : `En ${g.dias} días`;
-      return `<button class="aviso ${nivel}" data-act="irmes" data-v="${L.periodo(g.fecha)}">
+      return `<button class="aviso ${nivel}" data-act="irmes" data-v="${mesSueldo(g.fecha)}">
         <span class="dot" style="background:${g.color}"></span>
         <span class="grow"><b>${esc(g.banco)}</b> · ${L.diaSemana(g.fecha)} ${L.fechaCorta(g.fecha).slice(0, 5)}<br><span class="tiny">${cuando}</span></span>
         <b class="num">${soles(g.monto)}</b></button>`;
@@ -462,7 +491,7 @@ function vistaAvisos() {
 function vistaResumen() {
   const per = S.mes; const R = resumenMes(per); const items = R.items;
   if (!items.length) {
-    return vistaAvisos() + navMes() + `<div class="card empty"><div class="ico">🎉</div><b>Nada que pagar en ${L.nombreMes(per)}</b><p class="tiny">Deuda total pendiente: ${soles(deudaPendiente())}</p></div>`;
+    return vistaAvisos() + navMes() + `<div class="card empty"><div class="ico">🎉</div><b>Nada que pagar con tu sueldo de ${L.nombreMes(per).split(' ')[0]}</b><p class="tiny">Deuda total pendiente: ${soles(deudaPendiente())}</p></div>`;
   }
   const hoy = L.hoyISO();
   const bancos = {};
@@ -475,7 +504,7 @@ function vistaResumen() {
 
   const hero = `
   <div class="card hero">
-    <div class="label">Total a pagar en ${L.nombreMes(per)}</div>
+    <div class="label">A pagar con tu sueldo de ${L.nombreMes(per).split(' ')[0]} · vence del ${rangoSueldo(per).txt}</div>
     <div class="big num"><small>S/</small>${fmt.format(R.total)}</div>
     ${items.some(c => c.moneda === 'USD') ? `<div class="label" style="margin:-8px 0 10px">Incluye ${dinero(suma(items.filter(c => c.moneda === 'USD'), c => c.montoOrig), 'USD')} convertidos a S/ ${tipoCambio()}</div>` : ''}
     <div class="chips">
@@ -493,7 +522,7 @@ function vistaResumen() {
   <div class="card">
     <h3 style="flex-direction:column;align-items:flex-start;gap:2px">Estado de cuenta <span class="tiny">Compara con lo que cobra el banco</span></h3>
     ${listaBancos.map(b => {
-      const e = estadoDe(b.banco, per) || {};
+      const perB = L.periodo(b.fecha); const e = estadoDe(b.banco, perB) || {};
       const delBanco = items.filter(c => c.tarjeta.banco === b.banco);
       const nuestro = suma(delBanco.filter(c => c.moneda !== 'USD'), c => c.montoOrig);
       const nUsd = suma(delBanco.filter(c => c.moneda === 'USD'), c => c.montoOrig);
@@ -502,13 +531,13 @@ function vistaResumen() {
       const badge = e.pagado ? '<span class="badge ok">✓ Pagado</span>' : vencido ? '<span class="badge bad">! Vencido</span>' : `<span class="badge warn">Vence ${L.fechaCorta(b.fecha).slice(0, 5)}</span>`;
       return `<div class="banco">
         <div class="head"><div><b><span class="dot" style="display:inline-block;background:${b.color};margin-right:6px"></span>${esc(b.banco)}</b><div style="margin-top:4px">${badge}</div></div>
-          <button class="btn sm ghost" data-act="pagado" data-v="${esc(b.banco)}">${e.pagado ? 'Desmarcar' : 'Marcar pagado'}</button></div>
+          <button class="btn sm ghost" data-act="pagado" data-v="${esc(b.banco)}" data-per="${perB}">${e.pagado ? 'Desmarcar' : 'Marcar pagado'}</button></div>
         ${(() => { const its = items.filter(c => c.tarjeta.banco === b.banco); const ok = its.filter(c => validado(c.id)).length;
           return `<div class="tiny" style="margin:-4px 0 8px">${ok === its.length ? '✓ Todos los cargos validados' : `Validados ${ok} de ${its.length} cargos`}</div>`; })()}
         ${nUsd ? `<div class="tiny" style="margin:-4px 0 8px">En dólares: <b class="num">${dinero(nUsd, 'USD')}</b> (se paga aparte en el estado de cuenta)</div>` : ''}
         <div class="kv">
           <div><div class="k">Nuestro</div><div class="v num">${fmt.format(nuestro)}</div></div>
-          <div><div class="k">Banco cobra</div><input class="num" type="number" inputmode="decimal" step="0.01" placeholder="Escribir" data-banco-input="${esc(b.banco)}" value="${e.monto_banco ?? ''}"></div>
+          <div><div class="k">Banco cobra</div><input class="num" type="number" inputmode="decimal" step="0.01" placeholder="Escribir" data-banco-input="${esc(b.banco)}" data-per="${perB}" value="${e.monto_banco ?? ''}"></div>
           <div><div class="k">Diferencia</div><div class="v num" style="color:${dif == null ? 'var(--ink-3)' : Math.abs(dif) < 0.01 ? 'var(--ok)' : 'var(--danger)'}">${dif == null ? '—' : fmt.format(dif)}</div></div>
         </div></div>`;
     }).join('')}
@@ -537,7 +566,7 @@ function vistaResumen() {
         <div class="ctrack"><i class="${pctU >= 90 ? 'bad' : pctU >= 70 ? 'warn' : ''}" style="width:${pctU}%"></i></div>
         <div class="tiny">Usado ${soles(usada)} de ${soles(t.linea)} (${pctU}%)</div></div>`; }).join('')}</div>` : '';
 
-  return vistaAvisos() + navMes(EM.cerrado ? '✅ Mes cerrado' : 'Mes de pago') + cierre + hero + `<div class="grid-2">${vistaQuien(items)}${estado}</div>` +
+  return vistaAvisos() + navMes(EM.cerrado ? '✅ Mes cerrado' : '') + cierre + hero + `<div class="grid-2">${vistaQuien(items)}${estado}</div>` +
     (cTopes || cLinea ? `<div class="grid-2">${cTopes}${cLinea}</div>` : '') + detalle;
 }
 
@@ -671,7 +700,7 @@ function mensajePersona(p, items) {
   for (const c of items) (porT[c.tarjeta.id] ??= { t: c.tarjeta, items: [], f: c.fecha_pago }).items.push(c);
   const bloques = Object.values(porT);
   const fechaLim = items.map(c => c.fecha_pago).sort()[0];
-  let txt = `Hola ${nombrePila(p.nombre)} 👋\nTe paso el detalle de la tarjeta de ${L.nombreMes(S.mes)}:\n`;
+  let txt = `Hola ${nombrePila(p.nombre)} 👋\nTe paso el detalle de lo que usaste en mis tarjetas (pagos del ${rangoSueldo(S.mes).txt}):\n`;
   for (const b of bloques) {
     b.items.sort((x, y) => x.fecha_cargo.localeCompare(y.fecha_cargo));
     const fp = b.items[0].fecha_pago;
@@ -1361,7 +1390,7 @@ function vistaAnalisis() {
   const donut = graficoDonut(per, ing);
   const intereses = tarjetaIntereses();
   const sim = `<button class="card simcard" data-act="simular"><span class="ic">🧮</span><span class="grow"><b>¿Me alcanza para una compra?</b><br><span class="tiny">Simula una compra en cuotas y mira cómo quedan tus próximos meses</span></span>${ICON.chev}</button>`;
-  return navMes(EMa.cerrado ? '✅ Mes cerrado' : 'Mes de pago analizado') + kpis + sim +
+  return navMes(EMa.cerrado ? '✅ Mes cerrado' : '') + kpis + sim +
     `<div class="card"><h3>Lo que te digo de ${L.nombreMes(per).split(' ')[0]} <button class="btn sm ghost" data-act="ingreso" data-v="" data-per="${per}">+ Ingreso extra</button></h3>${notas.map(([n, ic, t]) => `<div class="nota-a ${n}"><span class="ic">${ic}</span><span>${t}</span></div>`).join('')}</div>` +
     `<div class="grid-2">${donut}${intereses}</div>` + chart1 + `<div class="grid-2">${chart2}${tabla}</div>`;
 }
@@ -1440,7 +1469,7 @@ function graficoMeses(datos, sel, hoyPer) {
   const linea = '';
   return `<div class="card"><h3>Mes a mes <span class="tiny">toca una barra para ver ese mes</span></h3>
     <div class="legend"><span><i style="background:var(--c-tuyo)"></i>Tu parte</span><span><i style="background:var(--c-otros)"></i>Otras personas</span>${ing ? '<span><i class="dash"></i>Ingresos del mes</span>' : ''}<span><i style="background:var(--ink-3);opacity:.45"></i>Meses que vienen</span></div>
-    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="Gasto por mes de pago">${g}${barras}${linea}</svg></div>`;
+    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="Gasto por mes de sueldo">${g}${barras}${linea}</svg></div>`;
 }
 function barPath(x, yTop, w, h, r) {
   r = Math.min(r, h, w / 2); const yb = yTop + h;
@@ -1474,6 +1503,9 @@ function vistaSueldo() {
     <h3>💼 Mi sueldo</h3>
     <div class="field"><label for="aj-ingreso">Sueldo neto mensual (lo que te depositan)</label>
       <div class="money sm"><span>S/</span><input class="input num" id="aj-ingreso" type="number" inputmode="decimal" step="0.01" placeholder="0.00" value="${ingreso() || ''}"></div></div>
+    <div class="field"><label for="aj-dia">Día del mes en que te depositan</label>
+      <input class="input num" id="aj-dia" type="number" inputmode="numeric" min="1" max="31" value="${diaSueldo()}">
+      <span class="tiny">Todo lo que vence desde ese día hasta un día antes del mes siguiente se paga con ese sueldo. Ej. con el ${diaSueldo()}: un pago del ${L.fechaCorta(L.armar(2026, 12, Math.max(1, Math.min(diasDePago()[0], 28)))).slice(0, 5)} se paga con el sueldo de ${diasDePago()[0] >= diaSueldo() ? 'diciembre' : 'noviembre'}.</span></div>
     <div class="field"><label for="aj-principal">¿Quién eres tú? (persona principal)</label>
       <select class="input" id="aj-principal">${pers.map(p => `<option value="${p.id}" ${p.id === pid ? 'selected' : ''}>${esc(p.nombre)}</option>`).join('')}</select></div>
     <p class="tiny" style="margin:0">Los trabajos aparte, gratificación o CTS se registran en <b>Ingresos extras</b>.</p>
@@ -1600,9 +1632,9 @@ function tarjetaIngresos() {
   const grupos = {}; for (const i of lista) (grupos[mesQueCubre(i.fecha)] ??= []).push(i);
   return `<div class="card">
     <h3>💵 Ingresos extras <button class="btn sm ghost" data-act="ingreso" data-v="">+ Agregar</button></h3>
-    <p class="tiny" style="margin:-6px 0 8px">Trabajos aparte, gratificación, CTS, bonos… Cada ingreso se suma a los primeros pagos que llegas a cubrir: si lo recibes después del día de pago, cuenta para el mes siguiente.</p>
+    <p class="tiny" style="margin:-6px 0 8px">Trabajos aparte, gratificación, CTS, bonos… Cada ingreso se suma al mes de sueldo de los primeros pagos que vencen después de recibirlo (si ya pasaron los pagos, cuenta para los siguientes).</p>
     ${Object.keys(grupos).length ? Object.entries(grupos).map(([per, arr]) => `
-      <div class="group-h" style="margin:10px 0 2px"><span>Para pagos de ${L.nombreMes(per)}</span><span class="num">${soles(suma(arr))}</span></div>
+      <div class="group-h" style="margin:10px 0 2px"><span>Se suma al sueldo de ${L.nombreMes(per)}</span><span class="num">${soles(suma(arr))}</span></div>
       ${arr.map(i => { const t = tipoIngreso(i.tipo); return `<button class="settings-item" data-act="ingreso" data-v="${i.id}"><span class="emo" style="font-size:18px">${t[1]}</span>
         <span class="grow"><b>${esc(i.descripcion || t[2])}</b><br><span class="tiny">${t[2]} · lo recibes el ${L.fechaCorta(i.fecha)}</span></span><b class="num">${soles(i.monto)}</b></button>`; }).join('')}`).join('')
       : '<p class="tiny" style="margin:4px 0">Aún no registras ingresos extras.</p>'}
@@ -1624,8 +1656,8 @@ function formIngreso(id, perSugerido) {
     ${i ? '<button class="btn danger" id="i-del" style="margin-top:10px">Eliminar</button>' : ''}`, (sh) => {
     const per = () => {
       const f = $('#i-fecha', sh).value; if (!f) { $('#i-per', sh).innerHTML = ''; return; }
-      const m = mesQueCubre(f); const mismo = m === L.periodo(f);
-      $('#i-per', sh).innerHTML = `Lo recibes el ${L.fechaCorta(f).slice(0, 5)} → te sirve para los pagos de <b>${L.nombreMes(m)}</b> (${fechasPagoTexto(m)})${mismo ? '' : `, porque los de ${L.nombreMes(L.periodo(f)).split(' ')[0]} vencen antes.`}`;
+      const m = mesQueCubre(f);
+      $('#i-per', sh).innerHTML = `Lo recibes el ${L.fechaCorta(f).slice(0, 5)} → se suma a tu <b>sueldo de ${L.nombreMes(m)}</b> y te sirve para los pagos del ${fechasPagoTexto(m)}.`;
     };
     $('#i-fecha', sh).addEventListener('input', per); per();
     grupoChips(sh, '#i-tipo', (v) => { F.tipo = v; });
@@ -1699,18 +1731,18 @@ function formSimular() {
       const cuotas = L.cronograma({ montoTotal: totalConInt, numCuotas: F.cuotas, primeraFechaPago: ciclo.primerPago, diaPago: t.dia_pago });
       const esMio = F.persona_id === principalId();
       const filas = cuotas.slice(0, 12).map(q => {
-        const per = L.periodo(q.fecha_pago); const r = resumenMes(per); const ing = ingresoMes(per);
+        const per = mesSueldo(q.fecha_pago); const r = resumenMes(per); const ing = ingresoMes(per);
         const tuyo = r2(r.tuyo + (esMio ? q.monto : 0)); const queda = ing ? r2(ing - tuyo) : null;
         const nivel = queda == null ? '' : queda < 0 ? 'bad' : ing && tuyo / ing >= 0.6 ? 'warn' : 'ok';
         return `<tr class="${nivel}"><td>${capital(L.mesCorto(per).slice(0, 3))} ${per.slice(2, 4)}</td><td>${fmt.format(r.tuyo)}</td><td>+${fmt.format(esMio ? q.monto : 0)}</td><td>${ing ? fmt.format(ing) : '—'}</td><td><b>${queda == null ? '—' : fmt.format(queda)}</b></td></tr>`;
       }).join('');
-      const peor = cuotas.map(q => { const per = L.periodo(q.fecha_pago); const ing = ingresoMes(per); return ing ? ing - (resumenMes(per).tuyo + (esMio ? q.monto : 0)) : null; }).filter(x => x != null);
+      const peor = cuotas.map(q => { const per = mesSueldo(q.fecha_pago); const ing = ingresoMes(per); return ing ? ing - (resumenMes(per).tuyo + (esMio ? q.monto : 0)) : null; }).filter(x => x != null);
       const minimo = peor.length ? Math.min(...peor) : null;
       const linea = Number(t.linea) > 0 ? r2(Number(t.linea) - lineaUsada(t) - F.monto) : null;
       let veredicto;
       if (minimo == null) veredicto = ['info', 'ℹ️', 'Agrega tu sueldo en Mi sueldo y avisos para decirte si te alcanza.'];
       else if (minimo < 0) veredicto = ['bad', '🚨', `<b>No te alcanza</b>: algún mes te quedarías en <b>${soles(minimo)}</b>. Prueba con más cuotas o espera.`];
-      else if (peor.some((x, i) => { const per = L.periodo(cuotas[i].fecha_pago); return (ingresoMes(per) - x) / ingresoMes(per) >= 0.6; })) veredicto = ['warn', '⚠️', `Te alcanza, pero justo: el mes más ajustado te quedarían <b>${soles(minimo)}</b>.`];
+      else if (peor.some((x, i) => { const per = mesSueldo(cuotas[i].fecha_pago); return (ingresoMes(per) - x) / ingresoMes(per) >= 0.6; })) veredicto = ['warn', '⚠️', `Te alcanza, pero justo: el mes más ajustado te quedarían <b>${soles(minimo)}</b>.`];
       else veredicto = ['ok', '💚', `<b>Sí te alcanza.</b> El mes más ajustado te quedarían <b>${soles(minimo)}</b>.`];
       res.innerHTML = `<div class="nota-a ${veredicto[0]}"><span class="ic">${veredicto[1]}</span><span>${veredicto[2]}${esMio ? '' : ' (es para otra persona: no afecta tu parte, pero sí ocupa tu línea).'}</span></div>
         ${linea != null ? `<div class="nota-a ${linea < 0 ? 'bad' : 'info'}"><span class="ic">💳</span><span>Línea disponible en ${esc(t.nombre)} después de comprar: <b>${soles(linea)}</b>${linea < 0 ? ' — no te alcanza la línea.' : '.'}</span></div>` : ''}
@@ -1934,7 +1966,7 @@ function formCompra(id, pre = null) {
         }
         await guardarCompra(c, F, p);
         cerrarHoja(); toast(c ? 'Cambios guardados' : 'Gasto guardado ✓');
-        if (!c) S.mes = L.periodo(p.cuotas[0].fecha_pago);
+        if (!c) S.mes = mesSueldo(p.cuotas[0].fecha_pago);
         render();
       } catch (e) { err.textContent = 'No se pudo guardar: ' + e.message; btn.disabled = false; btn.textContent = 'Reintentar'; }
     };
@@ -2207,9 +2239,9 @@ async function guardarAjustes(cambios, silencioso = false) {
   try { await db.upsert('ajustes', fila, 'user_id'); if (!silencioso) { toast('Guardado'); render(); } } catch (e) { toast('Error: ' + e.message); }
 }
 
-async function guardarEstado(banco, cambios) {
-  const actual = estadoDe(banco, S.mes);
-  const fila = { banco, periodo: S.mes, monto_banco: actual?.monto_banco ?? null, pagado: actual?.pagado ?? false, ...cambios };
+async function guardarEstado(banco, cambios, per = S.mes) {
+  const actual = estadoDe(banco, per);
+  const fila = { banco, periodo: per, monto_banco: actual?.monto_banco ?? null, pagado: actual?.pagado ?? false, ...cambios };
   if (!modoDemo) fila.user_id = S.sesion.user.id;
   try {
     await db.upsert('estados_cuenta', fila, 'user_id,banco,periodo');
@@ -2291,7 +2323,7 @@ async function exportar() {
   const filas = S.cargos.map(c => ({
     'FECHA DE COMPRA/COBRO': c.fecha_cargo, 'PERSONA QUE USA LA TARJETA': c.persona.nombre, 'QUE TARJETA USO?': c.tarjeta.nombre,
     'BANCO DONDE SE PAGA': c.tarjeta.banco, 'CATEGORIA': c.categoria.nombre, 'DESCRIPCION': c.descripcion, 'TIPO': c.tipo === 'fijo' ? 'FIJO MENSUAL' : 'COMPRA',
-    'MONTO CUOTA': c.monto, 'CUOTA': `${c.numero}/${c.total}`, 'FECHA DE PAGO': c.fecha_pago, 'MES DE PAGO': L.periodo(c.fecha_pago),
+    'MONTO CUOTA': c.monto, 'CUOTA': `${c.numero}/${c.total}`, 'FECHA DE PAGO': c.fecha_pago, 'MES DE PAGO': L.periodo(c.fecha_pago), 'MES DE SUELDO': mesSueldo(c.fecha_pago),
   })).sort((a, b) => a['FECHA DE PAGO'].localeCompare(b['FECHA DE PAGO']));
   const nombre = `mis-deudas-${L.hoyISO()}`;
   try {
@@ -2322,7 +2354,7 @@ const acciones = {
   filtrosincat: () => { S.filtro.categoria = '__sin'; render(); },
   selfijo: (el) => { const k = el.dataset.v; S.seleccionFijos.has(k) ? S.seleccionFijos.delete(k) : S.seleccionFijos.add(k); render(); },
   cancelarfijos: () => cancelarFijosSeleccionados(),
-  pagado: (el) => { const e = estadoDe(el.dataset.v, S.mes); guardarEstado(el.dataset.v, { pagado: !e?.pagado }); },
+  pagado: (el) => { const per = el.dataset.per || S.mes; const e = estadoDe(el.dataset.v, per); guardarEstado(el.dataset.v, { pagado: !e?.pagado }, per); },
   tarjeta: (el) => formTarjeta(el.dataset.v || null),
   persona: (el) => formPersona(el.dataset.v || null),
   categoria: (el) => formCategoria(el.dataset.v || null),
