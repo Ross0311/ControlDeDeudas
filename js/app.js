@@ -258,6 +258,12 @@ const ingresoMes = (per) => r2(ingreso() + suma(extrasMes(per)));
 const TIPOS_INGRESO = [['extra', '🛠️', 'Trabajo extra'], ['grati', '🎄', 'Gratificación'], ['cts', '🏦', 'CTS'], ['bono', '🎯', 'Bono'], ['otro', '💵', 'Otro']];
 const tipoIngreso = (k) => TIPOS_INGRESO.find(t => t[0] === k) || TIPOS_INGRESO[4];
 const validado = (clave) => S.validaciones.some(v => v.clave === clave);
+/** Personas que NO se cuentan en el estado de cuenta de un mes (se guarda en este equipo). */
+const excluidos = (per = S.mes) => { try { return new Set(JSON.parse(pref.get('excl-' + per) || '[]')); } catch { return new Set(); } };
+function alternarIncluido(pid) {
+  const ex = excluidos(); ex.has(pid) ? ex.delete(pid) : ex.add(pid);
+  pref.set('excl-' + S.mes, JSON.stringify([...ex])); const y = window.scrollY; render(); window.scrollTo(0, y);
+}
 const cobroDe = (personaId, per) => S.cobros.find(c => c.persona_id === personaId && c.periodo === per);
 
 /** Cuánto debe cada persona (que no eres tú) en un mes y cuánto ya pagó. */
@@ -488,10 +494,15 @@ function vistaAvisos() {
   </div>`;
 }
 
+function avisoHistorial() {
+  if (pref.get('rep-hist') || !S.compras.some(c => c.importado && c.cuota_ref)) return '';
+  const r = analizarHistorial(); const n = r.faltan.length + r.renombrar.length; if (!n) return '';
+  return `<button class="card nota" data-act="reparar">🔧 Encontré <b>${r.faltan.length}</b> cuota${r.faltan.length === 1 ? '' : 's'} del Excel antiguo sin anotar${r.renombrar.length ? ` y <b>${r.renombrar.length}</b> con otro nombre` : ''}. Toca para revisarlas.</button>`;
+}
 function vistaResumen() {
   const per = S.mes; const R = resumenMes(per); const items = R.items;
   if (!items.length) {
-    return vistaAvisos() + navMes() + `<div class="card empty"><div class="ico">🎉</div><b>Nada que pagar con tu sueldo de ${L.nombreMes(per).split(' ')[0]}</b><p class="tiny">Deuda total pendiente: ${soles(deudaPendiente())}</p></div>`;
+    return avisoHistorial() + vistaAvisos() + navMes() + `<div class="card empty"><div class="ico">🎉</div><b>Nada que pagar con tu sueldo de ${L.nombreMes(per).split(' ')[0]}</b><p class="tiny">Deuda total pendiente: ${soles(deudaPendiente())}</p></div>`;
   }
   const hoy = L.hoyISO();
   const bancos = {};
@@ -523,7 +534,9 @@ function vistaResumen() {
     <h3 style="flex-direction:column;align-items:flex-start;gap:2px">Estado de cuenta <span class="tiny">Compara con lo que cobra el banco</span></h3>
     ${listaBancos.map(b => {
       const perB = L.periodo(b.fecha); const e = estadoDe(b.banco, perB) || {};
-      const delBanco = items.filter(c => c.tarjeta.banco === b.banco);
+      const ex = excluidos(); const delBancoTodo = items.filter(c => c.tarjeta.banco === b.banco);
+      const delBanco = delBancoTodo.filter(c => !ex.has(c.persona.id));
+      const fuera = delBancoTodo.filter(c => ex.has(c.persona.id));
       const nuestro = suma(delBanco.filter(c => c.moneda !== 'USD'), c => c.montoOrig);
       const nUsd = suma(delBanco.filter(c => c.moneda === 'USD'), c => c.montoOrig);
       const dif = e.monto_banco != null ? r2(Number(e.monto_banco) - nuestro) : null;
@@ -534,6 +547,7 @@ function vistaResumen() {
           <button class="btn sm ghost" data-act="pagado" data-v="${esc(b.banco)}" data-per="${perB}">${e.pagado ? 'Desmarcar' : 'Marcar pagado'}</button></div>
         ${(() => { const its = items.filter(c => c.tarjeta.banco === b.banco); const ok = its.filter(c => validado(c.id)).length;
           return `<div class="tiny" style="margin:-4px 0 8px">${ok === its.length ? '✓ Todos los cargos validados' : `Validados ${ok} de ${its.length} cargos`}</div>`; })()}
+        ${fuera.length ? `<div class="tiny" style="margin:-4px 0 8px">Sin contar a ${[...new Set(fuera.map(c => nombrePila(c.persona.nombre)))].join(', ')} (${totalTxt(fuera)})</div>` : ''}
         ${nUsd ? `<div class="tiny" style="margin:-4px 0 8px">En dólares: <b class="num">${dinero(nUsd, 'USD')}</b> (se paga aparte en el estado de cuenta)</div>` : ''}
         <div class="kv">
           <div><div class="k">Nuestro</div><div class="v num">${fmt.format(nuestro)}</div></div>
@@ -566,7 +580,7 @@ function vistaResumen() {
         <div class="ctrack"><i class="${pctU >= 90 ? 'bad' : pctU >= 70 ? 'warn' : ''}" style="width:${pctU}%"></i></div>
         <div class="tiny">Usado ${soles(usada)} de ${soles(t.linea)} (${pctU}%)</div></div>`; }).join('')}</div>` : '';
 
-  return vistaAvisos() + navMes(EM.cerrado ? '✅ Mes cerrado' : '') + cierre + hero + `<div class="grid-2">${vistaQuien(items)}${estado}</div>` +
+  return avisoHistorial() + vistaAvisos() + navMes(EM.cerrado ? '✅ Mes cerrado' : '') + cierre + hero + `<div class="grid-2">${vistaQuien(items)}${estado}</div>` +
     (cTopes || cLinea ? `<div class="grid-2">${cTopes}${cLinea}</div>` : '') + detalle;
 }
 
@@ -599,14 +613,16 @@ function vistaQuien(items) {
       const porT = {}; for (const c of its) { (porT[c.tarjeta.id] ??= { t: c.tarjeta, m: 0, f: c.fecha_pago }).m += c.monto; }
       const ts = Object.values(porT).sort((a, b) => b.m - a.m);
       const esYo = p.id === pid;
-      return `<div class="pblock ${abierto ? 'open' : ''}">
+      const incl = !excluidos().has(p.id);
+      return `<div class="pblock ${abierto ? 'open' : ''} ${incl ? '' : 'fuera'}">
+        <div class="prowwrap"><button class="vcheck ${incl ? 'on' : ''}" data-act="incluir" data-v="${p.id}" aria-label="${incl ? 'No contar en el estado de cuenta' : 'Contar en el estado de cuenta'}" title="Contar en el estado de cuenta"></button>
         <button class="prow" data-act="abrir" data-v="${p.id}">
           <span class="avatar">${esc(iniciales(p.nombre))}</span>
           <span class="grow"><b>${esc(p.nombre)}</b>${esYo ? ' <span class="badge">Tú</span>' : (() => { const cb = cobroDe(p.id, S.mes); const pg = Number(cb?.monto || 0);
               return pg >= tot - 0.009 ? ' <span class="badge ok">✓ Pagó</span>' : pg > 0 ? ` <span class="badge warn">Pagó ${soles(pg)}</span>` : ' <span class="badge">Pendiente</span>'; })()}
             <span class="stack">${ts.map(x => `<i style="flex:${x.m};background:${x.t.color}"></i>`).join('')}</span></span>
           <b class="num">${totalTxt(its)}</b>${ICON.chev}
-        </button>
+        </button></div>
         <div class="pchips">${ts.map(x => `<span class="pchip"><span class="dot" style="background:${x.t.color}"></span>${esc(x.t.nombre)} <b class="num">${soles(x.m)}</b></span>`).join('')}</div>
         ${abierto ? `<div class="pdet">
           ${its.sort((a, b) => a.fecha_cargo.localeCompare(b.fecha_cargo)).map(c => `<div class="subrow"><span>${c.categoria.emoji}</span><span class="grow">${esc(c.descripcion || 'Sin descripción')}${c.total > 1 ? ` · ${c.numero}/${c.total}` : ''}${c.tipo === 'fijo' ? ' · fijo' : ''}</span><span class="num">${dinero(c.montoOrig, c.moneda)}</span></div>`).join('')}
@@ -617,7 +633,7 @@ function vistaQuien(items) {
         </div>` : ''}
       </div>`;
     }).join('')}
-    <p class="tiny" style="margin:10px 0 0">Toca a una persona para ver el detalle y mandarle su mensaje.</p>
+    <p class="tiny" style="margin:10px 0 0">✓ El check decide quién se suma en el <b>Estado de cuenta</b> (quítalo si esa persona paga su propia tarjeta). Toca el nombre para ver el detalle y mandarle su mensaje.</p>
   </div>`;
 }
 
@@ -1165,6 +1181,68 @@ async function reporteCredito(crId) {
   });
 }
 
+// ===================== Reparar cuotas del Excel antiguo =====================
+/** En el Excel cada cuota era una fila suelta: a veces faltaron las últimas cuotas o se anotaron con otro nombre. */
+function analizarHistorial() {
+  const series = {};
+  for (const c of S.compras) {
+    if (!c.importado || !c.cuota_ref) continue;
+    const [n, t] = c.cuota_ref.split('/').map(Number); if (!(t > 1)) continue;
+    (series[`${c.tarjeta_id}|${c.fecha_compra}|${t}`] ??= []).push({ c, n, t });
+  }
+  const palabras = (d) => new Set(normalizar(d).split(/[^a-z0-9]+/).filter(w => w.length > 3 && !/^\d+$/.test(w)));
+  const faltan = [], renombrar = [];
+  for (const filas of Object.values(series)) {
+    // Agrupa por monto; une grupos sin cuotas repetidas que comparten alguna palabra (ej. "aceite")
+    let grupos = Object.values(filas.reduce((a, f) => { (a[r2(f.c.monto_total)] ??= []).push(f); return a; }, {}));
+    let unido = true;
+    while (unido) { unido = false;
+      for (let i = 0; i < grupos.length && !unido; i++) for (let j = i + 1; j < grupos.length && !unido; j++) {
+        const ni = new Set(grupos[i].map(f => f.n)); const choque = grupos[j].some(f => ni.has(f.n));
+        const pi = new Set(grupos[i].flatMap(f => [...palabras(f.c.descripcion)])); const comun = grupos[j].some(f => [...palabras(f.c.descripcion)].some(w => pi.has(w)));
+        if (!choque && comun) { grupos[i] = grupos[i].concat(grupos[j]); grupos.splice(j, 1); unido = true; }
+      } }
+    for (const g of grupos) {
+      g.sort((a, b) => a.n - b.n); const primero = g[0], ultimo = g[g.length - 1]; const t = primero.t; const nums = new Set(g.map(f => f.n));
+      for (let k = primero.n + 1; k <= t; k++) if (!nums.has(k)) {
+        const tj = tarjetaDe(ultimo.c.tarjeta_id);
+        faltan.push({ base: ultimo.c, n: k, t, monto: r2(ultimo.c.monto_total), fecha_pago: L.sumarMeses(ultimo.c.primera_fecha_pago, k - ultimo.n, tj.dia_pago || L.partes(ultimo.c.primera_fecha_pago).d), descripcion: primero.c.descripcion });
+      }
+      for (const f of g.slice(1)) if (normalizar(f.c.descripcion) !== normalizar(primero.c.descripcion)) renombrar.push({ c: f.c, n: f.n, t, nuevo: primero.c.descripcion });
+    }
+  }
+  return { faltan, renombrar };
+}
+function abrirReparacion() {
+  const { faltan, renombrar } = analizarHistorial();
+  if (!faltan.length && !renombrar.length) { toast('Tu historial de cuotas está completo ✓'); return; }
+  abrirHoja('🔧 Revisar cuotas del historial', `
+    <p class="tiny" style="margin:-4px 0 12px">En el Excel antiguo cada cuota era una fila aparte. Encontré esto (no cambio nada hasta que confirmes):</p>
+    ${faltan.length ? `<div class="group-h" style="margin-top:0"><span>Cuotas que faltaron anotar</span><span>${faltan.length}</span></div>
+      <div class="card" style="padding-top:6px;padding-bottom:6px">${faltan.map(x => `<div class="row"><span class="cnum warn">${x.n}</span><div class="grow"><div class="t1">${esc(x.descripcion)}</div><div class="t2">Cuota ${x.n}/${x.t} · ${esc(tarjetaDe(x.base.tarjeta_id).nombre)} · paga ${L.fechaCorta(x.fecha_pago)}</div></div><div class="amt num">${soles(x.monto)}</div></div>`).join('')}</div>` : ''}
+    ${renombrar.length ? `<div class="group-h"><span>Misma compra con otro nombre</span><span>${renombrar.length}</span></div>
+      <div class="card" style="padding-top:6px;padding-bottom:6px">${renombrar.map(x => `<div class="row"><span class="cnum">${x.n}</span><div class="grow"><div class="t2">Cuota ${x.n}/${x.t}: <s>${esc(x.c.descripcion)}</s></div><div class="t1">→ ${esc(x.nuevo)}</div></div></div>`).join('')}</div>` : ''}
+    <button class="btn" id="rh-ok">Corregir todo</button>
+    <button class="btn ghost" id="rh-no" style="margin-top:10px">Ahora no</button>`, (sh) => {
+    $('#rh-no', sh).onclick = () => { pref.set('rep-hist', 'omitido'); cerrarHoja(); render(); };
+    $('#rh-ok', sh).onclick = async () => {
+      const b = $('#rh-ok', sh); b.disabled = true; b.textContent = 'Corrigiendo…';
+      try {
+        const compras = [], cuotas = [];
+        for (const x of faltan) {
+          const id = uid(); const c = x.base;
+          compras.push({ id, persona_id: c.persona_id, tarjeta_id: c.tarjeta_id, categoria_id: c.categoria_id || null, descripcion: x.descripcion, monto_total: x.monto, moneda: c.moneda || 'PEN', num_cuotas: 1,
+            fecha_compra: c.fecha_compra, primera_fecha_pago: x.fecha_pago, pago_manual: true, importado: true, cuota_ref: `${x.n}/${x.t}`, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+          cuotas.push({ id: uid(), compra_id: id, numero: x.n, total: x.t, monto: x.monto, fecha_pago: x.fecha_pago });
+        }
+        if (compras.length) { await db.insertar('compras', compras); S.compras.push(...compras); await db.insertar('cuotas', cuotas); S.cuotas.push(...cuotas); }
+        for (const x of renombrar) { await db.actualizar('compras', x.c.id, { descripcion: x.nuevo }); x.c.descripcion = x.nuevo; }
+        pref.set('rep-hist', 'hecho'); cerrarHoja(); toast(`Listo: ${faltan.length} cuota${faltan.length === 1 ? '' : 's'} agregada${faltan.length === 1 ? '' : 's'} y ${renombrar.length} nombre${renombrar.length === 1 ? '' : 's'} corregido${renombrar.length === 1 ? '' : 's'}`); render();
+      } catch (e) { b.disabled = false; b.textContent = 'Reintentar'; toast('Error: ' + e.message); }
+    };
+  });
+}
+
 // ===================== Préstamos =====================
 const faltaPrestamo = (x) => r2(Number(x.monto) - Number(x.devuelto || 0));
 function mensajePrestamo(x) {
@@ -1556,6 +1634,7 @@ function vistaAjustes() {
   return `<div class="grid-2">${tarjetaAjustes()}
   <div class="card">
     <h3>📁 Mis datos</h3>
+    <button class="settings-item" data-act="reparar"><span class="grow"><b>Revisar cuotas del historial</b><br><span class="tiny">Completa cuotas del Excel antiguo que no se anotaron</span></span>${ICON.chev}</button>
     <button class="settings-item" data-act="exportar"><span class="grow"><b>Exportar a Excel</b><br><span class="tiny">Todas las cuotas y fijos con su categoría</span></span>${ICON.chev}</button>
     <label class="settings-item" style="cursor:pointer"><span class="grow"><b>Importar historial</b><br><span class="tiny">${importados ? `Ya importaste ${importados} registros` : 'Sube el archivo historial_deudas.json'}</span></span>${ICON.chev}
       <input type="file" accept=".json,application/json" id="imp" class="hidden"></label>
@@ -1846,8 +1925,14 @@ function formCompra(id, pre = null) {
     <label for="c-cuota">Cuota mensual que te cobra el banco</label>
     <div class="money sm"><span class="c-mon-s2">${F.moneda === 'USD' ? 'US$' : 'S/'}</span><input class="input num" id="c-cuota" type="number" inputmode="decimal" step="0.01" value="${F.cuotaFija}"></div>
     <span class="tiny" id="c-cuota-h"></span></div>
-  <div id="c-man-w"><div class="switch"><div><b style="font-size:14px">Cambiar fecha del primer pago</b><div class="tiny">Solo si el banco lo facturó en otro mes</div></div><button type="button" class="toggle ${F.manual ? 'on' : ''}" id="c-man" aria-label="Fecha manual"></button></div>
-  <div class="field ${F.manual ? '' : 'hidden'}" id="c-fman-w"><label for="c-fman">Primer pago</label><input class="input" id="c-fman" type="date" value="${F.fecha_manual}"></div></div>
+  <div id="c-man-w" class="card" style="padding:12px 14px;margin-bottom:14px">
+    <b style="font-size:14px">📅 ¿El banco lo cobró en otro mes?</b>
+    <div class="tiny" style="margin:2px 0 10px">La fecha de pago se calcula sola. Si el banco lo procesó tarde (o antes), muévelo aquí; las demás cuotas se corren igual.</div>
+    <div class="btnrow"><button type="button" class="btn sm ghost grow" id="c-ant">◀ Un mes antes</button><button type="button" class="btn sm ghost grow" id="c-sig">Un mes después ▶</button></div>
+    <div class="switch" style="padding:10px 0 0"><span class="tiny">Poner la fecha exacta a mano</span><button type="button" class="toggle ${F.manual ? 'on' : ''}" id="c-man" aria-label="Fecha manual"></button></div>
+    <div class="field ${F.manual ? '' : 'hidden'}" id="c-fman-w" style="margin:8px 0 0"><label for="c-fman">Primer pago</label><input class="input" id="c-fman" type="date" value="${F.fecha_manual}"></div>
+    <button type="button" class="btn sm ghost ${F.manual ? '' : 'hidden'}" id="c-auto" style="margin-top:8px;width:100%">↺ Volver a la fecha automática</button>
+  </div>
   <div class="preview" id="c-prev"></div>
   <div class="err" id="c-err"></div>
   <button class="btn" id="c-save">${c ? 'Guardar cambios' : 'Guardar gasto'}</button>
@@ -1944,11 +2029,18 @@ function formCompra(id, pre = null) {
     };
     $('#c-menos', sh).onclick = () => { $('#c-cuotas', sh).value = Math.max(1, (parseInt($('#c-cuotas', sh).value) || 1) - 1); pintar(); };
     $('#c-mas', sh).onclick = () => { $('#c-cuotas', sh).value = Math.min(60, (parseInt($('#c-cuotas', sh).value) || 1) + 1); pintar(); };
-    $('#c-man', sh).onclick = (e) => {
-      F.manual = !F.manual; e.currentTarget.classList.toggle('on', F.manual); $('#c-fman-w', sh).classList.toggle('hidden', !F.manual);
+    const ponerManual = (on) => { F.manual = on; $('#c-man', sh).classList.toggle('on', on); $('#c-fman-w', sh).classList.toggle('hidden', !on); $('#c-auto', sh).classList.toggle('hidden', !on); };
+    $('#c-man', sh).onclick = () => {
+      ponerManual(!F.manual);
       if (F.manual && !$('#c-fman', sh).value) { const p = plan(); if (p) $('#c-fman', sh).value = p.ciclo.primerPago; }
       pintar();
     };
+    const mover = (k) => { val(); const p = plan(); if (!p) return; const base = F.manual && F.fecha_manual ? F.fecha_manual : p.ciclo.primerPago;
+      const t = tarjetaDe(F.tarjeta_id); $('#c-fman', sh).value = L.sumarMeses(base, k, t.dia_pago || L.partes(base).d); ponerManual(true); pintar();
+      toast(`Primer pago: ${L.fechaCorta($('#c-fman', sh).value)}`); };
+    $('#c-ant', sh).onclick = () => mover(-1);
+    $('#c-sig', sh).onclick = () => mover(1);
+    $('#c-auto', sh).onclick = () => { $('#c-fman', sh).value = ''; ponerManual(false); pintar(); };
     const tf = $('#c-fijo', sh); if (tf) tf.onclick = () => { F.fijo = !F.fijo; tf.classList.toggle('on', F.fijo); pintar(); };
     $('#c-save', sh).onclick = async () => {
       val(); const p = plan(); const err = $('#c-err', sh);
@@ -2370,6 +2462,8 @@ const acciones = {
   cobro: (el) => formCobro(el.dataset.v, Number(el.dataset.total)),
   simular: () => formSimular(),
   envios: () => abrirEnvios(false),
+  incluir: (el) => alternarIncluido(el.dataset.v),
+  reparar: () => abrirReparacion(),
   credito: (el) => formCredito(el.dataset.v || null),
   vercredito: (el) => { S.creditoSel = el.dataset.v || null; S.tab = 'creditos'; render(); window.scrollTo(0, 0); },
   pagocredito: (el) => formPagoCredito(el.dataset.v, null, el.dataset.n ? +el.dataset.n : null),
