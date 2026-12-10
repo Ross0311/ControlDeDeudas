@@ -436,3 +436,11 @@ svg.donut { width: 100%; max-width: 300px; display: block; margin: 4px auto 8px;
 .pblock.fuera .prow { opacity: .45; }
 .pblock.fuera .pchips { opacity: .45; }
 .pblock .pchips, .pblock .pdet { margin-left: 82px; }
+
+/* ===================== v11 · compras divididas ===================== */
+.divbox { padding: 12px 14px; margin-bottom: 14px; }
+.divrow { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px dashed var(--line); }
+.divrow:first-child { border-top: 0; }
+.money.xs { width: 130px; flex: none; }
+.money.xs span { font-size: 14px; left: 10px; }
+.money.xs input { font-size: 17px; font-weight: 800; padding: 9px 10px 9px 36px; }

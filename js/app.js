@@ -216,6 +216,12 @@ const tarjetaDe = (id) => S.tarjetas.find(t => t.id === id) || { nombre: '¿?', 
 const personaDe = (id) => S.personas.find(p => p.id === id) || { nombre: '¿?' };
 const categoriaDe = (id) => S.categorias.find(c => c.id === id) || SIN_CAT;
 const compraDe = (id) => S.compras.find(c => c.id === id);
+/** Texto "👥 con Luis y Angie" para compras divididas */
+function compartidaTxt(compra) {
+  if (!compra?.grupo) return '';
+  const otros = S.compras.filter(x => x.grupo === compra.grupo && x.id !== compra.id).map(x => nombrePila(personaDe(x.persona_id).nombre));
+  return otros.length ? ` · 👥 con ${otros.join(', ').replace(/, ([^,]*)$/, ' y $1')}` : '';
+}
 const ordenar = (arr) => [...arr].sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0) || a.nombre.localeCompare(b.nombre));
 const estadoDe = (banco, per) => S.estados.find(e => e.banco === banco && e.periodo === per);
 const diasAviso = () => (Array.isArray(S.ajustes.dias_aviso) && S.ajustes.dias_aviso.length ? S.ajustes.dias_aviso : DIAS_AVISO_DEF).map(Number).sort((a, b) => b - a);
@@ -656,7 +662,7 @@ function vistaDetalle(items) {
         <button class="vcheck ${v ? 'on' : ''}" data-act="validar" data-v="${c.id}" aria-label="${v ? 'Quitar validación' : 'Marcar como validado'}"></button>
         <span class="emo" title="${esc(c.categoria.nombre)}">${c.categoria.emoji}</span>
         <div class="grow tap" data-act="${c.tipo === 'fijo' ? 'fijo' : 'editar'}" data-v="${c.ref}"><div class="t1">${esc(c.descripcion || 'Sin descripción')}</div>
-          <div class="t2">${esc(nombreCorto(c.persona.nombre))} · ${L.fechaCorta(c.fecha_cargo).slice(0, 5)}${c.total > 1 ? ` · cuota ${c.numero}/${c.total}` : ''}${c.tipo === 'fijo' ? ' · 🔁 fijo' : ''}</div></div>
+          <div class="t2">${esc(nombreCorto(c.persona.nombre))} · ${L.fechaCorta(c.fecha_cargo).slice(0, 5)}${c.total > 1 ? ` · cuota ${c.numero}/${c.total}` : ''}${c.tipo === 'fijo' ? ' · 🔁 fijo' : ''}${c.tipo === 'cuota' ? compartidaTxt(compraDe(c.ref)) : ''}</div></div>
         <div class="amt num tap" data-act="${c.tipo === 'fijo' ? 'fijo' : 'editar'}" data-v="${c.ref}">${dinero(c.montoOrig, c.moneda)}</div>
       </div>`; }).join('')}
     </div>`;
@@ -789,7 +795,7 @@ function listaCompras() {
       <span class="emo" style="--c:${t.color}" title="${esc(cat.nombre)}">${cat.emoji}</span>
       <div class="grow"><div class="t1">${esc(c.descripcion || 'Sin descripción')}</div>
         <div class="t2">${L.fechaCorta(c.fecha_compra).slice(0, 5)} · ${esc(nombreCorto(personaDe(c.persona_id).nombre))} · ${esc(t.nombre)}</div>
-        <div class="t2">${info}</div></div>
+        <div class="t2">${info}${compartidaTxt(c)}</div></div>
       <div class="amt num">${dinero(montoDe(c), c.moneda)}</div></div>`;
   };
 
@@ -1904,6 +1910,17 @@ function formCompra(id, pre = null) {
     const auto = L.cronograma({ montoTotal: c.monto_total, numCuotas: c.num_cuotas, primeraFechaPago: '2000-01-01' }).map(q => q.monto);
     if (qs.length === c.num_cuotas && qs.some((q, k) => Math.abs(Number(q.monto) - auto[k]) > 0.005)) F.montosCuotas = qs.map(q => Number(q.monto));
   }
+  // Compra dividida entre varias personas: se edita como una sola
+  const miembros = c?.grupo ? S.compras.filter(x => x.grupo === c.grupo) : (c ? [c] : []);
+  F.dividir = miembros.length > 1; F.partes = {}; F.partesManual = F.dividir;
+  if (F.dividir) {
+    F.monto = suma(miembros, x => x.monto_total);
+    const porNum = {}; for (const m of miembros) for (const q of S.cuotas.filter(q => q.compra_id === m.id)) porNum[q.numero] = r2((porNum[q.numero] || 0) + Number(q.monto));
+    const auto = L.cronograma({ montoTotal: F.monto, numCuotas: F.num_cuotas, primeraFechaPago: '2000-01-01' }).map(q => q.monto);
+    const enteras = Object.keys(porNum).sort((a, b) => a - b).map(k => porNum[k]);
+    F.montosCuotas = F.num_cuotas > 1 && enteras.length === F.num_cuotas && enteras.some((v, k) => Math.abs(v - auto[k]) > 0.005) ? enteras : null;
+    for (const m of miembros) { const q1 = S.cuotas.filter(q => q.compra_id === m.id).sort((a, b) => a.numero - b.numero)[0]; F.partes[m.persona_id] = F.num_cuotas > 1 ? Number(q1?.monto || 0) : Number(m.monto_total); }
+  }
   if (pre) Object.assign(F, pre);
   let nPrevio = F.num_cuotas;
 
@@ -1914,7 +1931,15 @@ function formCompra(id, pre = null) {
   <div class="field"><label for="c-desc">Descripción</label><input class="input" id="c-desc" placeholder="¿En qué se gastó?" value="${esc(F.descripcion)}" autocomplete="off" list="dl-desc">
     <datalist id="dl-desc">${[...new Set(S.compras.map(x => x.descripcion).filter(Boolean))].slice(0, 200).map(d => `<option value="${esc(d)}">`).join('')}</datalist></div>
   <div class="field"><span class="lbl">Categoría <span class="tiny" id="c-sug"></span></span><div class="chips-sel scroll" id="c-cat">${chipsCategorias(cats, F.categoria_id)}</div></div>
-  <div class="field"><span class="lbl">¿Quién usó la tarjeta?</span><div class="chips-sel" id="c-pers">${chipsPersonas(pers, F.persona_id)}<button type="button" class="chip-sel add" id="c-addp">+ Nueva</button></div></div>
+  <div class="switch"><div><b style="font-size:14px">👥 Dividir entre varias personas</b><div class="tiny">Una sola compra; cada uno paga su parte</div></div><button type="button" class="toggle ${F.dividir ? 'on' : ''}" id="c-div" aria-label="Dividir"></button></div>
+  <div class="field ${F.dividir ? 'hidden' : ''}" id="c-pers-w"><span class="lbl">¿Quién usó la tarjeta?</span><div class="chips-sel" id="c-pers">${chipsPersonas(pers, F.persona_id)}<button type="button" class="chip-sel add" id="c-addp">+ Nueva</button></div></div>
+  <div class="card divbox ${F.dividir ? '' : 'hidden'}" id="c-div-w">
+    <span class="lbl">¿Entre quiénes?</span>
+    <div class="chips-sel" id="c-div-pers" style="margin:6px 0 10px">${pers.map(p => `<button type="button" class="chip-sel ${F.partes[p.id] != null ? 'on' : ''}" data-id="${p.id}">${esc(nombreCorto(p.nombre))}</button>`).join('')}</div>
+    <div id="c-div-rows"></div>
+    <div class="btnrow" style="margin-top:8px"><button type="button" class="btn sm ghost grow" id="c-div-igual">⚖️ Repartir en partes iguales</button></div>
+    <div id="c-div-sum" style="margin-top:8px"></div>
+  </div>
   <div class="field"><span class="lbl">Tarjeta</span><div class="chips-sel" id="c-tarj">${chipsTarjetas(tarjs, F.tarjeta_id)}</div></div>
   ${c ? '' : `<div class="switch"><div><b style="font-size:14px">🔁 Es un gasto fijo mensual</b><div class="tiny">Se repite cada mes con el mismo monto hasta que lo canceles</div></div><button type="button" class="toggle" id="c-fijo" aria-label="Gasto fijo"></button></div>`}
   <div class="two">
@@ -1936,7 +1961,7 @@ function formCompra(id, pre = null) {
   <div class="preview" id="c-prev"></div>
   <div class="err" id="c-err"></div>
   <button class="btn" id="c-save">${c ? 'Guardar cambios' : 'Guardar gasto'}</button>
-  ${c ? `<button class="btn ghost" id="c-tofijo" style="margin-top:10px">🔁 Convertir en gasto fijo mensual</button>
+  ${c ? `<button class="btn ghost ${miembros.length > 1 ? 'hidden' : ''}" id="c-tofijo" style="margin-top:10px">🔁 Convertir en gasto fijo mensual</button>
          <button class="btn danger" id="c-del" style="margin-top:10px">Eliminar gasto</button>` : ''}
   ${c?.importado ? '<p class="tiny" style="text-align:center">Registro importado del Excel antiguo</p>' : ''}`;
 
@@ -2018,6 +2043,44 @@ function formCompra(id, pre = null) {
     $('#c-mon', sh).onclick = (e) => { const b = e.target.closest('[data-m]'); if (!b) return; F.moneda = b.dataset.m; sh.querySelectorAll('#c-mon button').forEach(x => x.classList.toggle('on', x === b)); pintar(); };
     grupoChips(sh, '#c-cat', (v) => { F.categoria_id = v; F.catManual = true; $('#c-sug', sh).textContent = ''; });
     grupoChips(sh, '#c-pers', (v) => { F.persona_id = v; });
+    // ----- Dividir entre personas -----
+    const baseDiv = () => { const p = plan(); if (!p) return 0; return F.num_cuotas > 1 ? p.cuotas[0].monto : p.total; };
+    const elegidos = () => [...sh.querySelectorAll('#c-div-pers .on')].map(b => b.dataset.id);
+    const igual = () => { const ids = elegidos(); const base = baseDiv(); const k = ids.length; if (!k) return;
+      const parte = Math.floor(base / k * 100) / 100; F.partes = {}; ids.forEach((id, i) => { F.partes[id] = i === k - 1 ? r2(base - parte * (k - 1)) : parte; }); F.partesManual = false; };
+    const sumaDiv = () => {
+      const base = baseDiv(); const ids = elegidos(); const tot = r2(ids.reduce((a, id) => a + (Number(F.partes[id]) || 0), 0)); const dif = r2(base - tot);
+      const por = F.num_cuotas > 1 ? 'de cada cuota' : 'del total';
+      $('#c-div-sum', sh).innerHTML = ids.length < 2 ? '<span class="tiny">Elige al menos 2 personas.</span>'
+        : Math.abs(dif) < 0.01 ? `<span class="tiny txt-ok">✓ Las partes suman ${dinero(tot, F.moneda)} ${por}.</span>`
+        : `<span class="tiny txt-warn">Las partes suman ${dinero(tot, F.moneda)}; ${dif > 0 ? 'faltan' : 'sobran'} ${dinero(Math.abs(dif), F.moneda)} para llegar a ${dinero(base, F.moneda)} ${por}.</span>`;
+    };
+    const filasDiv = () => {
+      const ids = elegidos(); const n = F.num_cuotas;
+      if (!F.partesManual || ids.some(id => F.partes[id] == null) || Object.keys(F.partes).some(id => !ids.includes(id))) igual();
+      $('#c-div-rows', sh).innerHTML = ids.map(id => { const p = personaDe(id); const v = Number(F.partes[id]) || 0;
+        return `<div class="divrow"><span class="avatar">${esc(iniciales(p.nombre))}</span><span class="grow"><b>${esc(nombreCorto(p.nombre))}</b>${n > 1 ? `<br><span class="tiny div-tot" data-pid="${id}">${n} cuotas · total ≈ ${dinero(r2(v * n), F.moneda)}</span>` : ''}</span>
+          <div class="money xs"><span>${F.moneda === 'USD' ? 'US$' : 'S/'}</span><input class="input num div-in" data-pid="${id}" type="number" inputmode="decimal" step="0.01" value="${v.toFixed(2)}"></div></div>`; }).join('') +
+        `<p class="tiny" style="margin:4px 0 0">${n > 1 ? 'Monto que paga cada uno <b>en cada cuota</b>.' : 'Monto que paga cada uno.'}</p>`;
+      sumaDiv();
+    };
+    $('#c-div', sh).onclick = (e) => {
+      F.dividir = !F.dividir; e.currentTarget.classList.toggle('on', F.dividir);
+      $('#c-div-w', sh).classList.toggle('hidden', !F.dividir); $('#c-pers-w', sh).classList.toggle('hidden', F.dividir);
+      if (F.dividir && !elegidos().length) { const b = sh.querySelector(`#c-div-pers [data-id="${F.persona_id}"]`); b?.classList.add('on'); }
+      if (F.dividir) filasDiv();
+    };
+    $('#c-div-pers', sh).onclick = (e) => { const b = e.target.closest('[data-id]'); if (!b) return; b.classList.toggle('on'); filasDiv(); };
+    $('#c-div-igual', sh).onclick = () => { igual(); filasDiv(); };
+    $('#c-div-rows', sh).addEventListener('input', (e) => { if (!e.target.classList.contains('div-in')) return; F.partes[e.target.dataset.pid] = e.target.value; F.partesManual = true;
+      const t = sh.querySelector(`.div-tot[data-pid="${e.target.dataset.pid}"]`); if (t) t.textContent = `${F.num_cuotas} cuotas · total ≈ ${dinero(r2((Number(e.target.value) || 0) * F.num_cuotas), F.moneda)}`;
+      sumaDiv(); });
+    // Si cambia el monto o las cuotas, se vuelve a repartir (salvo que hayas editado a mano)
+    const repartirSiCambia = () => { if (F.dividir) { if (!F.partesManual) igual(); filasDiv(); } };
+    ['#c-monto', '#c-cuotas', '#c-cuota'].forEach(sel => $(sel, sh).addEventListener('input', () => setTimeout(repartirSiCambia, 0)));
+    $('#c-menos', sh).addEventListener('click', () => setTimeout(repartirSiCambia, 0));
+    $('#c-mas', sh).addEventListener('click', () => setTimeout(repartirSiCambia, 0));
+    if (F.dividir) filasDiv();
     grupoChips(sh, '#c-tarj', (v) => { F.tarjeta_id = v; pintar(); });
     $('#c-addp', sh).onclick = async () => {
       const n = prompt('Nombre de la persona'); if (!n?.trim()) return;
@@ -2056,18 +2119,27 @@ function formCompra(id, pre = null) {
           await db.insertar('fijos', f); S.fijos.push(f);
           cerrarHoja(); toast('Gasto fijo guardado 🔁'); render(); return;
         }
-        await guardarCompra(c, F, p);
-        cerrarHoja(); toast(c ? 'Cambios guardados' : 'Gasto guardado ✓');
+        if (F.dividir) {
+          const ids = [...sh.querySelectorAll('#c-div-pers .on')].map(b => b.dataset.id);
+          const base = F.num_cuotas > 1 ? p.cuotas[0].monto : p.total; const tot = r2(ids.reduce((a, id) => a + (Number(F.partes[id]) || 0), 0));
+          if (ids.length < 2) { err.textContent = 'Elige al menos 2 personas para dividir'; btn.disabled = false; btn.textContent = 'Guardar'; return; }
+          if (Math.abs(tot - base) >= 0.01) { err.textContent = `Las partes deben sumar ${dinero(base, F.moneda)} (ahora suman ${dinero(tot, F.moneda)})`; btn.disabled = false; btn.textContent = 'Guardar'; return; }
+          await guardarCompraDividida(miembros, F, p, ids.map(id => ({ pid: id, parte: Number(F.partes[id]) })), base);
+        } else {
+          if (miembros.length > 1) await borrarCompras(miembros.filter(m => m.id !== c.id));
+          if (c && c.grupo) c.grupo = null;
+          await guardarCompra(c, F, p);
+        }
+        cerrarHoja(); toast(c ? 'Cambios guardados' : F.dividir ? 'Compra dividida y guardada 👥' : 'Gasto guardado ✓');
         if (!c) S.mes = mesSueldo(p.cuotas[0].fecha_pago);
         render();
       } catch (e) { err.textContent = 'No se pudo guardar: ' + e.message; btn.disabled = false; btn.textContent = 'Reintentar'; }
     };
     if (c) {
       $('#c-del', sh).onclick = async () => {
-        if (!confirm('¿Eliminar este gasto y todas sus cuotas?')) return;
+        if (!confirm(miembros.length > 1 ? `Esta compra está dividida entre ${miembros.length} personas. ¿Eliminarla completa, con todas sus cuotas?` : '¿Eliminar este gasto y todas sus cuotas?')) return;
         try {
-          await db.borrar('compras', c.id); if (modoDemo) await db.borrarDonde('cuotas', 'compra_id', c.id);
-          S.compras = S.compras.filter(x => x.id !== c.id); S.cuotas = S.cuotas.filter(q => q.compra_id !== c.id);
+          await borrarCompras(miembros.length ? miembros : [c]);
           cerrarHoja(); toast('Gasto eliminado'); render();
         } catch (e) { toast('Error: ' + e.message); }
       };
@@ -2080,6 +2152,33 @@ function formCompra(id, pre = null) {
   });
 }
 
+async function borrarCompras(lista) {
+  const ids = lista.map(x => x.id); if (!ids.length) return;
+  await db.borrarVarios('compras', ids);
+  if (modoDemo) await db.borrarVarios('cuotas', S.cuotas.filter(q => ids.includes(q.compra_id)).map(q => q.id));
+  S.compras = S.compras.filter(x => !ids.includes(x.id)); S.cuotas = S.cuotas.filter(q => !ids.includes(q.compra_id));
+}
+
+/** Guarda una compra dividida: una compra por persona (mismo grupo), cada una con sus cuotas. */
+async function guardarCompraDividida(miembros, F, p, partes, base) {
+  const ahora = new Date().toISOString();
+  const grupo = miembros.find(m => m.grupo)?.grupo || uid();
+  const previo = miembros[0];
+  if (miembros.length) await borrarCompras(miembros);
+  const nuevas = [], cuotas = []; const acum = p.cuotas.map(() => 0); let acumTotal = 0;
+  partes.forEach(({ pid, parte }, i) => {
+    const ultimo = i === partes.length - 1; const ratio = base ? parte / base : 0; const id = uid();
+    const monto_total = ultimo ? r2(p.total - acumTotal) : r2(p.total * ratio); acumTotal = r2(acumTotal + monto_total);
+    nuevas.push({ id, grupo, persona_id: pid, tarjeta_id: F.tarjeta_id, categoria_id: F.categoria_id || null, descripcion: F.descripcion.trim(), monto_total, moneda: F.moneda || 'PEN',
+      num_cuotas: F.num_cuotas, fecha_compra: F.fecha_compra, primera_fecha_pago: p.cuotas[0].fecha_pago, pago_manual: !!p.usarManual, importado: false,
+      created_at: previo?.created_at || ahora, updated_at: ahora });
+    p.cuotas.forEach((q, k) => { const m = ultimo ? r2(q.monto - acum[k]) : r2(q.monto * ratio); acum[k] = r2(acum[k] + m);
+      cuotas.push({ id: uid(), compra_id: id, numero: q.numero, total: q.total, monto: m, fecha_pago: q.fecha_pago }); });
+  });
+  await db.insertar('compras', nuevas); S.compras.push(...nuevas);
+  await db.insertar('cuotas', cuotas); S.cuotas.push(...cuotas);
+}
+
 async function guardarCompra(c, F, p) {
   const ahora = new Date().toISOString();
   const datos = {
@@ -2087,6 +2186,7 @@ async function guardarCompra(c, F, p) {
     monto_total: p.total, moneda: F.moneda || 'PEN', num_cuotas: F.num_cuotas, fecha_compra: F.fecha_compra,
     primera_fecha_pago: p.cuotas[0].fecha_pago, pago_manual: !!p.usarManual, updated_at: ahora,
   };
+  if (c && 'grupo' in c) datos.grupo = c.grupo || null;
   const id = c?.id || uid();
   const cuotas = p.cuotas.map(q => ({ id: uid(), compra_id: id, numero: q.numero, total: q.total, monto: q.monto, fecha_pago: q.fecha_pago }));
   if (c) {
